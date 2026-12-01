@@ -244,6 +244,8 @@ def register_hooks(registry=None) -> None:
     from hcu_sglang.multimodal_gen.subblock_sparse import (
         around_build_dense_impl,
         around_get_runner,
+        around_route,
+        around_sparse_attention_heads,
     )
 
     HookRegistry.register(
@@ -256,6 +258,18 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.layers.attention.backends."
         "subblock_sparse_attn._get_subblock_sparse_attention_runner",
         around_get_runner,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.layers.attention.backends."
+        "subblock_sparse_attn.SubBlockSparseAttentionImpl._sparse_attention_heads",
+        around_sparse_attention_heads,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.layers.attention.backends."
+        "subblock_sparse.router.SubBlockRouter.route",
+        around_route,
         HookType.AROUND,
     )
     HookRegistry.register(

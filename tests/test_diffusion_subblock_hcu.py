@@ -1,7 +1,11 @@
+import os
+import sys
 from importlib.util import find_spec
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import msgspec
 import torch
 
 from hcu_sglang.multimodal_gen import subblock_sparse as bsa
@@ -15,6 +19,65 @@ class SubBlockHcuTests(unittest.TestCase):
         ordered = bsa._sorted_active_indices(index, counts, 5)
         self.assertEqual(ordered.tolist(), [[[[2, 4, 0, 1, 3], [0, 1, 2, 3, 4]]]])
         self.assertTrue(torch.equal(index, original))
+
+    def test_compact_sort_before_mixed_rows_reach_kernel(self):
+        class Plan(msgspec.Struct, frozen=True):
+            index: torch.Tensor
+
+        q = SimpleNamespace(device=torch.device("cuda"))
+        k = torch.empty(1, 257, 1, 1)
+        counts = torch.tensor([[[2, 5]]], dtype=torch.int32)
+        plan = Plan(torch.tensor([[[[4, 1], [3, 2]]]], dtype=torch.int32))
+        full = torch.arange(5, dtype=torch.int32).expand(1, 1, 2, 5)
+        route = Mock(return_value=plan)
+        kernel = Mock(return_value=(object(), None))
+        kernel_module = SimpleNamespace(bsa_attn_blk64_fwd=kernel)
+        backend_module = SimpleNamespace(_cached_block_sizes=lambda *_: torch.ones(5))
+        modules = {
+            "dcu_bsa": kernel_module,
+            "sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn": backend_module,
+        }
+
+        def original(impl, query, key, value, *, sparse_query_block_mask):
+            selected = bsa.around_route(route, SimpleNamespace(block_size_k=64), query, key, 0.75, 1)
+            index = full.clone()
+            index[..., :1, :2] = selected.index[..., :1, :]
+            return bsa.hcu_sparse_attention(query, key, value, index, 5, 1, counts)
+
+        with patch.dict(sys.modules, modules), patch.object(bsa, "is_hcu", return_value=True):
+            with patch.dict(os.environ, {"HCU_SUBBLOCK_COMPACT_SORT": "0"}):
+                bsa.around_sparse_attention_heads(original, None, q, k, k)
+                baseline = kernel.call_args.args[3]
+            with (
+                patch.dict(os.environ, {"HCU_SUBBLOCK_COMPACT_SORT": "1"}),
+                patch.object(bsa, "_sorted_active_indices", side_effect=AssertionError),
+            ):
+                bsa.around_sparse_attention_heads(original, None, q, k, k)
+                compact = kernel.call_args.args[3]
+
+        self.assertTrue(torch.equal(compact, baseline))
+        self.assertEqual(compact[..., 0, :2].tolist(), [[[1, 4]]])
+        self.assertEqual(plan.index[..., 0, :].tolist(), [[[4, 1]]])
+        self.assertIsNone(bsa._compact_route_ready.get())
+
+    def test_aligned_compact_plan_keeps_order(self):
+        q = SimpleNamespace(device=torch.device("cuda"))
+        k = torch.empty(1, 256, 1, 1)
+        plan = object()
+
+        def original(impl, query, key, value, *, sparse_query_block_mask):
+            result = bsa.around_route(
+                Mock(return_value=plan), SimpleNamespace(block_size_k=64), query, key, 0.75, 1
+            )
+            self.assertTrue(bsa._compact_route_ready.get())
+            return result
+
+        with (
+            patch.dict(os.environ, {"HCU_SUBBLOCK_COMPACT_SORT": "1"}),
+            patch.object(bsa, "is_hcu", return_value=True),
+        ):
+            self.assertIs(bsa.around_sparse_attention_heads(original, None, q, k, k), plan)
+        self.assertIsNone(bsa._compact_route_ready.get())
 
     def test_other_platform_uses_original_runner(self):
         original = Mock()

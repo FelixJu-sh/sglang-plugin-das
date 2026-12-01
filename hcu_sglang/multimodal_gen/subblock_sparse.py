@@ -1,9 +1,14 @@
+import os
+from contextvars import ContextVar
 from functools import lru_cache
 from types import MethodType
 
 import torch
 
 from hcu_sglang.utils.detection import is_hcu
+
+
+_compact_route_ready = ContextVar("hcu_subblock_compact_route_ready", default=None)
 
 
 def _sorted_active_indices(index, block_counts, num_blocks):
@@ -22,17 +27,49 @@ def hcu_sparse_attention(q, k, v, index, topk, softmax_scale, block_counts=None)
     )
 
     sizes = _cached_block_sizes(k.shape[1], k.device)
+    if not _compact_route_ready.get():
+        index = _sorted_active_indices(index, block_counts, sizes.numel())
     out, _ = bsa_attn_blk64_fwd(
         q,
         k,
         v,
-        _sorted_active_indices(index, block_counts, sizes.numel()),
+        index,
         topk,
         block_sizes=sizes,
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
     )
     return out
+
+
+def around_sparse_attention_heads(
+    original, impl, q, k, v, *, sparse_query_block_mask=None
+):
+    if (
+        os.getenv("HCU_SUBBLOCK_COMPACT_SORT", "0") != "1"
+        or q.device.type != "cuda"
+        or not is_hcu()
+    ):
+        return original(impl, q, k, v, sparse_query_block_mask=sparse_query_block_mask)
+
+    token = _compact_route_ready.set(False)
+    try:
+        return original(impl, q, k, v, sparse_query_block_mask=sparse_query_block_mask)
+    finally:
+        _compact_route_ready.reset(token)
+
+
+def around_route(original, router, q, k, sparsity, softmax_scale):
+    plan = original(router, q, k, sparsity=sparsity, softmax_scale=softmax_scale)
+    if _compact_route_ready.get() is None:
+        return plan
+
+    if k.shape[1] % router.block_size_k:
+        from msgspec.structs import replace
+
+        plan = replace(plan, index=plan.index.sort(dim=-1).values)
+    _compact_route_ready.set(True)
+    return plan
 
 
 @lru_cache(maxsize=None)

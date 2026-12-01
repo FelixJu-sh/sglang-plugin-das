@@ -5333,6 +5333,21 @@ HCU 通过原有 flash-attn 的变长入口执行 sBSA 的内部稠密回退。
 45.43 ms，sBSA 含路由、排序和执行为 22.48 ms。固定稀疏计划的四个边界
 Q 行通过 FP32 参考比对。
 
+### 2026-12-01 紧凑 TopK 排序对照
+
+在插件基线 `c15226a` 和 SGLang `v0.5.22` 上沿用 HCU SubBlock 路由与原生算子接线。
+`HCU_SUBBLOCK_COMPACT_SORT=0`（默认）在 runner 内整理有效索引前缀。
+设为 `1` 时，若 K 序列有不足 64 token 的尾块，先对 router 产出的紧凑 TopK 索引
+升序排序，再由 SGLang 展开混合行。完整 K 块直接使用路由顺序。
+只有同一次 attention 调用的路由经过该 Hook，runner 才跳过原有排序。
+两组沿用相同的块选择、有效计数、尾块长度、算子和内部稠密路径。
+
+可用同一个 wheel 分别以 `0` 和 `1` 启动 Diffusion 服务。保持设备布局、权重、
+请求、去噪步、稀疏参数、Cache-DiT 参数和内核构建一致，分别记录阶段耗时与
+完整服务耗时。已有的 AITER 兼容实验可在两组使用相同的 provider 适配。
+验证覆盖四项 CPU 单测，包括未对齐的尾块、稠密与稀疏混合行、对齐形状和回退。
+两个新增 Hook 已在 CPU 平台通过注册与应用检查。HIP 数值、Graph、整模型生成和性能对照待同环境执行。
+
 ## 2026-11-20 Qwen-Image 2.1 四卡 Ulysses 直收
 
 在 `release/sglang_v0.5.22`（基线 `8b730e0`）将实验插件的 Ulysses 直收迁入
