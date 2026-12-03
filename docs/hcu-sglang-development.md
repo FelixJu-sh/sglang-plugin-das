@@ -5348,6 +5348,32 @@ Q 行通过 FP32 参考比对。
 验证覆盖四项 CPU 单测，包括未对齐的尾块、稠密与稀疏混合行、对齐形状和回退。
 两个新增 Hook 已在 CPU 平台通过注册与应用检查。HIP 数值、Graph、整模型生成和性能对照待同环境执行。
 
+### 2026-12-03 按请求选择 SageAttention 稠密回退
+
+在 SGLang 0.5.22 的 SubBlock 稠密构造 Hook 中接入 SageAttention packed-varlen 执行。
+启用方法见 [MiniMax H3 SubBlock 的 SageAttention 回退](configuration.md#minimax-h3-subblock-的-sageattention-回退)。
+H3 去噪阶段把当前请求传入 forward context，插件读取已解析执行计划的 `task`。
+FL2VA 与 Ref2VA 的早期稠密调用可以选用 SageAttention，T2VA 调用现有 FA2。
+Sage 路径沿用现有 HCU 包装层传递 packed 序列边界、softmax scale 和非因果语义，
+外层仍执行 SubBlock 的 BF16 HIP BSA 和紧凑排序策略。
+
+提交范围包括环境开关、现有稠密 Hook、共享 SageAttention packed-varlen 包装的可选
+padding 字段兼容及路由测试。CPU 单测覆盖开关的默认与启用、同一实例的交替请求、
+步数边界及缺失 packed 序列边界。已有 SageAttention 单测覆盖连续张量、int32
+offset、padding 及可选 wheel 的发现。
+
+在 gfx938 隔离服务上用 8 卡 FP8 权重、SP8、Cache-DiT 和紧凑排序，
+关闭 FP8 GEMM 手动预热及服务预热，按 T2VA、FL2VA、T2VA 顺序运行
+`request.sh` 的请求。第 1–10 步的实际算子依次为 FA2、SageAttention 和 FA2，
+三条请求的第 11–50 步均命中 BF16 HIP BSA。Cache-DiT 重算位置相同，
+两条 T2VA 的视频 SSIM 为 1.0000。Sage 侧复用 `sageattention-das` 0.1.0
+（gfx938 扩展 SHA-256 `7900a2b1e4791f30a9d3c0c93b8956f06e15833d35dfad2e2a9cbcd510e45d12`）。
+隔离服务通过兼容层将 `dcu_bsa` 接口转给既有 AITER BF16 内核，BSA 扩展
+SHA-256 为 `9a5dd64c8c3f64fd2333e5732937729e32b6ffe108d8a8555c52039e30f6a7b8`。
+日志在实验工作区的 `experiments/h3_sage_request_dispatch_U5ImR6/`。
+本次 22 项相关单测中通过 21 项，独立 `dcu_bsa` wheel 的单测因该环境
+使用 AITER 而跳过。Ref2VA 的本提交整服务验证和性能 A/B 待执行。
+
 ## 2026-11-20 Qwen-Image 2.1 四卡 Ulysses 直收
 
 在 `release/sglang_v0.5.22`（基线 `8b730e0`）将实验插件的 Ulysses 直收迁入

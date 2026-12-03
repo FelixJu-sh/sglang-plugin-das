@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import os
 import sys
 from importlib.util import find_spec
@@ -8,7 +9,8 @@ from unittest.mock import Mock, patch
 import msgspec
 import torch
 
-from hcu_sglang.multimodal_gen import subblock_sparse as bsa
+from hcu_sglang.config import SUBBLOCK_SAGE_FALLBACK_ENV
+from hcu_sglang.multimodal_gen import attention, subblock_sparse as bsa
 
 
 class SubBlockHcuTests(unittest.TestCase):
@@ -86,6 +88,81 @@ class SubBlockHcuTests(unittest.TestCase):
             runner = bsa.around_get_runner(original, device, "sage_fp8")
         self.assertIs(runner, original.return_value)
         original.assert_called_once_with(device, "sage_fp8")
+
+    def test_sage_fallback_is_opt_in(self):
+        base = "sglang.multimodal_gen.runtime.layers.attention"
+        modules = {
+            f"{base}.selector": SimpleNamespace(
+                component_attn_backend_context_manager=lambda *_: nullcontext(),
+            ),
+            f"{base}.backends.attention_backend": SimpleNamespace(
+                AttentionImpl=type("AttentionImpl", (), {"forward_varlen": object()}),
+            ),
+        }
+        dense = type("Dense", (), {"forward_varlen": Mock()})()
+        original = Mock(return_value=dense)
+        impl = SimpleNamespace(layer_enabled=True, schedule=SimpleNamespace(skip_first_steps=10))
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {SUBBLOCK_SAGE_FALLBACK_ENV: "0"}),
+            patch.object(bsa, "is_hcu", return_value=True),
+            patch.object(bsa, "is_hcu_native_fp8_supported", return_value=True),
+            patch.object(bsa, "_wrap_h3_dense_fallback") as wrap,
+        ):
+            self.assertIs(bsa.around_build_dense_impl(original, impl, causal=False), dense)
+            wrap.assert_not_called()
+            os.environ[SUBBLOCK_SAGE_FALLBACK_ENV] = "1"
+            self.assertIs(bsa.around_build_dense_impl(original, impl, causal=False), dense)
+            wrap.assert_called_once_with(dense, impl.schedule)
+
+    def test_sage_fallback_uses_current_request_and_early_step(self):
+        root = "sglang.multimodal_gen.runtime"
+        context = SimpleNamespace(forward_batch=None, current_timestep=0)
+        modules = {
+            f"{root}.server_args": SimpleNamespace(
+                get_global_server_args=lambda: SimpleNamespace(
+                    enable_torch_compile=False, enable_breakable_cuda_graph=False,
+                ),
+            ),
+            f"{root}.managers.forward_context": SimpleNamespace(
+                get_forward_context_or_none=lambda: context,
+            ),
+            f"{root}.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan":
+                SimpleNamespace(minimax_h3_plan_from_batch=lambda batch: batch),
+        }
+        fa2 = Mock(return_value=object())
+        dense = SimpleNamespace(forward_varlen=fa2)
+        qkv = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(4096, 7, 128))
+        cu = torch.tensor([0, 4096], dtype=torch.int32)
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(attention, "_hcu_sage_backend", return_value="SAGE_ATTN"),
+            patch.object(attention, "_sage_forward_varlen", return_value=object()) as sage,
+        ):
+            bsa._wrap_h3_dense_fallback(
+                dense, SimpleNamespace(skip_first_steps=10, min_seq_len=4096)
+            )
+            for task, step, bounds, expected in (
+                ("t2va", 0, (0, 4096), fa2),
+                ("fl2va", 9, (0, 4096), sage),
+                ("ref2va", 0, (0, 4096), sage),
+                ("t2va", 9, (0, 4096), fa2),
+                ("fl2va", 10, (0, 4096), fa2),
+                ("fl2va", 0, None, fa2),
+                (None, 0, (0, 4096), fa2),
+            ):
+                with self.subTest(task=task, step=step, bounds=bounds):
+                    context.forward_batch = SimpleNamespace(task=task) if task else None
+                    context.current_timestep = step
+                    out = dense.forward_varlen(
+                        qkv, qkv, qkv, cu_seqlens=cu, max_seqlen=4096,
+                        cu_seqlens_host=bounds,
+                    )
+                    self.assertIs(out, expected.return_value)
+            sage.assert_called_with(
+                dense, qkv, qkv, qkv, cu_seqlens=cu, max_seqlen=4096,
+                cu_seqlens_host=(0, 4096),
+            )
 
     @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "requires HIP")
     def test_partial_key_block_and_heterogeneous_counts(self):

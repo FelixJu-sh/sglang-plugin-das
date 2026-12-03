@@ -315,3 +315,21 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 部署可以省略这些重复 export。`GPU_MAX_HW_QUEUES`、网络/RDMA、缓存路径、
 插件启用、`HCU_SLIMQUANT`、bootstrap timeout 与超长上下文许可保留在部署层；
 不能把本节点的驱动绕行和资源选择作为所有模型的默认值。
+
+## MiniMax H3 SubBlock 的 SageAttention 回退
+
+`HCU_SUBBLOCK_SAGE_FALLBACK` 是插件启动时读取的布尔开关，默认关闭。
+在安装了匹配 gfx938、DTK、Torch 和 Python 的 `sageattention-das` wheel 后，
+启动服务前设置 `export HCU_SUBBLOCK_SAGE_FALLBACK=1`。继续使用
+`--attention-backend subblock_sparse_attn` 和
+`--component-attention-backends text_encoder=torch_sdpa,transformer=subblock_sparse_attn`。
+修改开关后重启服务。
+
+`task=fl2va` 和 `task=ref2va` 在 `skip_first_steps` 指定的稠密时段，
+由 SageAttention 执行支持的 BF16、head dim 128、非因果长序列 packed-varlen attention。
+`task=t2va`、缺少已解析任务的请求、短序列以及开启 Torch compile 或 breakable CUDA
+graph 的服务使用现有稠密实现。未安装 SageAttention 或 wheel 缺少变长入口时记录告警，
+保留现有稠密路径。第 `skip_first_steps + 1` 步起由原有 SubBlock 调度选择路径。
+
+本项使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) 维护。
+版本、测试和适用边界见 [开发记录](hcu-sglang-development.md#2026-12-03-按请求选择-sageattention-稠密回退)。

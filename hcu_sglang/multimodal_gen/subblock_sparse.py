@@ -5,7 +5,8 @@ from types import MethodType
 
 import torch
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.config import subblock_sage_fallback_enabled
+from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
 
 
 _compact_route_ready = ContextVar("hcu_subblock_compact_route_ready", default=None)
@@ -109,6 +110,58 @@ def _hcu_fa2_forward_varlen(
     return output[0] if isinstance(output, tuple) else output
 
 
+def _wrap_h3_dense_fallback(dense_impl, schedule):
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    args = get_global_server_args()
+    if args.enable_torch_compile or args.enable_breakable_cuda_graph:
+        return
+
+    from hcu_sglang.multimodal_gen.attention import (
+        _hcu_sage_backend,
+        _sage_forward_varlen,
+    )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        get_forward_context_or_none,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+        minimax_h3_plan_from_batch,
+    )
+
+    if _hcu_sage_backend() is None:
+        return
+    original = dense_impl.forward_varlen
+    sage = MethodType(_sage_forward_varlen, dense_impl)
+
+    def forward_varlen(
+        query, key, value, *, cu_seqlens, max_seqlen, cu_seqlens_host=None
+    ):
+        context = get_forward_context_or_none()
+        attention = original
+        if (
+            context is not None
+            and 0 <= context.current_timestep < schedule.skip_first_steps
+            and cu_seqlens_host is not None
+            and max_seqlen >= schedule.min_seq_len
+            and query.is_cuda
+            and query.dtype == key.dtype == value.dtype == torch.bfloat16
+            and query.shape[-1] == 128
+        ):
+            plan = minimax_h3_plan_from_batch(context.forward_batch)
+            if plan is not None and plan.task in {"fl2va", "ref2va"}:
+                attention = sage
+        return attention(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+
+    dense_impl.forward_varlen = forward_varlen
+
+
 def around_build_dense_impl(original, impl, *, causal):
     if not is_hcu():
         return original(impl, causal=causal)
@@ -131,4 +184,12 @@ def around_build_dense_impl(original, impl, *, causal):
 
         if isinstance(dense_impl, FlashAttention2Impl):
             dense_impl.forward_varlen = MethodType(_hcu_fa2_forward_varlen, dense_impl)
+    if (
+        not causal
+        and impl.layer_enabled
+        and impl.schedule.skip_first_steps > 0
+        and subblock_sage_fallback_enabled()
+        and is_hcu_native_fp8_supported()
+    ):
+        _wrap_h3_dense_fallback(dense_impl, impl.schedule)
     return dense_impl

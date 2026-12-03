@@ -52,7 +52,7 @@ def _sage_forward_varlen(
         trailing_padding_used_len(
             total_tokens=query.shape[0], max_seqlen=max_seqlen, bounds=bounds
         )
-        if self.packed_trailing_padding
+        if getattr(self, "packed_trailing_padding", False)
         else None
     )
     if any(left == right for left, right in zip(bounds, bounds[1:])):

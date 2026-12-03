@@ -181,3 +181,13 @@ def deepep_disable_recv_hook():
     if raw not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
         raise ValueError(f"{DEEPEP_DISABLE_RECV_HOOK_ENV}: invalid boolean {raw!r}")
     return raw in {"1", "true", "yes", "on"}
+
+
+SUBBLOCK_SAGE_FALLBACK_ENV = "HCU_SUBBLOCK_SAGE_FALLBACK"
+
+
+def subblock_sage_fallback_enabled():
+    raw = os.environ.get(SUBBLOCK_SAGE_FALLBACK_ENV, "0").lower()
+    if raw not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+        raise ValueError(f"{SUBBLOCK_SAGE_FALLBACK_ENV}: invalid boolean {raw!r}")
+    return raw in {"1", "true", "yes", "on"}
