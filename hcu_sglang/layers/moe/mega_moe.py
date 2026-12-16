@@ -543,7 +543,11 @@ def should_use_mega_moe(
             raise RuntimeError("The standalone HCU INT8 MegaMoE path requires eager execution")
         if getattr(moe.experts, "_mega_moe_hcu_int4_weights", False):
             raise RuntimeError("HCU INT4 MegaMoE requires --disable-cuda-graph")
-        if getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
+        if (
+            getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
+            and getattr(moe.experts, "_mega_moe_hcu_runtime", None)
+            != _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+        ):
             raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
         # deepgemm.mega supports capture with the graph's static padded rows;
         # topk masks the non-token rows. Keep the same prepared weights/runtime
@@ -1169,7 +1173,7 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts, *, ct_method=None) -> None:
         raise ValueError(
             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
         )
-    if not cuda_graph_fully_disabled():
+    if runtime != _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM and not cuda_graph_fully_disabled():
         raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
     if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
         from deepgemm.mega import tile256_gate_up
@@ -1201,6 +1205,43 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts, *, ct_method=None) -> None:
         setattr(experts, scale_name, torch.nn.Parameter(scale, requires_grad=False))
         if ct_method is not None:
             delattr(experts, name + "_packed")
+    if (
+        runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+        and experts.w13_weight.is_cuda
+        and experts.w2_weight.device == experts.w13_weight.device
+    ):
+        import deepgemm.mega as _dg_mega
+
+        if hasattr(_dg_mega, "set_megamoe_w4a8_mls_max_tokens"):
+            _dg_mega.set_megamoe_w4a8_mls_max_tokens(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            )
+        if getattr(_dg_mega, "w4a8_mls_build_enabled", lambda **_: False)(tile256=True) and hasattr(
+            getattr(_dg_mega, "_C", None), "w4a8_mls_repack_weights"
+        ):
+            l1_w = experts.w13_weight.data
+            l2_w = experts.w2_weight.data
+            if (
+                l1_w.dim() == 3
+                and l2_w.dim() == 3
+                and l1_w.shape[1] % 2 == 0
+                and l2_w.shape[1] == l1_w.shape[2] * 2
+                and l2_w.shape[2] * 2 == l1_w.shape[1] // 2
+                and (l1_w.shape[2] * 2) >= 256
+                and (l1_w.shape[2] * 2) % 256 == 0
+                and (l1_w.shape[1] // 2) >= 256
+                and (l1_w.shape[1] // 2) % 256 == 0
+            ):
+                w13_ob, w13s_ob, w2_ob, w2s_ob = _dg_mega._C.w4a8_mls_repack_weights(
+                    l1_w,
+                    experts.w13_weight_scale.data,
+                    l2_w,
+                    experts.w2_weight_scale.data,
+                )
+                experts.w13_weight = torch.nn.Parameter(w13_ob, requires_grad=False)
+                experts.w13_weight_scale = torch.nn.Parameter(w13s_ob, requires_grad=False)
+                experts.w2_weight = torch.nn.Parameter(w2_ob, requires_grad=False)
+                experts.w2_weight_scale = torch.nn.Parameter(w2s_ob, requires_grad=False)
     experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
     metadata = get_global_expert_location_metadata()
