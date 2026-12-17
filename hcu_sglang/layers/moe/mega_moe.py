@@ -644,9 +644,20 @@ def forward_mega_moe(
         else moe._forward_shared_experts(hidden_states)
     )
 
+    fuse_shared_add = (
+        _is_hcu
+        and shared_output is not None
+        and os.getenv("SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
     with mega_stream_ctx:
         y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            apply_routed_scaling_factor=not fuse_shared_add,
         )
 
     if fork_mega_moe:
@@ -655,6 +666,23 @@ def forward_mega_moe(
             y.record_stream(current_stream)
 
     if shared_output is not None:
+        if fuse_shared_add:
+            routed_scale = (
+                1.0
+                if getattr(
+                    moe.topk, "topk_config", moe.topk
+                ).apply_routed_scaling_factor_on_output
+                else float(moe.routed_scaling_factor)
+            )
+            if (
+                routed_scale != 1.0
+                and shared_output.shape == y.shape
+                and shared_output.dtype == y.dtype
+            ):
+                shared_output.add_(y, alpha=routed_scale)
+                return shared_output
+            if routed_scale != 1.0:
+                y.mul_(routed_scale)
         y.add_(shared_output)
     return y
 
@@ -665,6 +693,7 @@ def _run_mega_routed(
     forward_batch: Optional[ForwardBatch],
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
+    apply_routed_scaling_factor: bool = True,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -727,11 +756,14 @@ def _run_mega_routed(
         routed_scaling_factor=(
             1.0
             if (
-                getattr(
-                    moe.topk, "topk_config", moe.topk
-                ).apply_routed_scaling_factor_on_output
-                if _is_hcu
-                else moe.experts.should_fuse_routed_scaling_factor_in_topk
+                not apply_routed_scaling_factor
+                or (
+                    getattr(
+                        moe.topk, "topk_config", moe.topk
+                    ).apply_routed_scaling_factor_on_output
+                    if _is_hcu
+                    else moe.experts.should_fuse_routed_scaling_factor_in_topk
+                )
             )
             else float(moe.routed_scaling_factor)
         ),
