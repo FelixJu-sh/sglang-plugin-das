@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-17 DSV41 Decode GEMM](#2026-12-17-dsv41-decode-gemm)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
@@ -8238,3 +8239,10 @@ FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker �
 `SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` 默认关闭。两个 Decode 节点同时启用并重启后，target 和 draft 复用同一低延迟布局，避免两者切换时反复清理缓冲区。要求 EP16 同轨传输、隐藏维 5120、各层每 rank 通信容量相同，且 draft 走 Channel FP8 掩码计算。布局不兼容时初始化报错。关闭并重启可恢复独立布局。
 
 target 使用 416 个物理专家和 top-6。draft 在 EPLB 后将 128 或 160 个物理专家按原 rank 和本地槽号映射到每 rank 26 槽，top-3 补三个编号为 -1、权重为 0 的路由。统计和计算只访问有效槽。down 投影写入完整输出的有效前缀，combine 沿用 dispatch 的扩展路由和 handle。真实布局切换的清理逻辑保持不变。
+
+## 2026-12-17 DSV41 Decode GEMM
+
+- 在现有 W8A8、BF16、路由和 Markov 投影入口按尺寸与布局选择 Triton 内核。配置来自 gfx938 64 CU、DP32/EP32、DSpark 5、每 rank BS 1 至 32 的候选集合。Markov 专用路径仅覆盖 M=20 的完整词表布局。
+- 插件默认关闭。设置 `SGLANG_HCU_DSV41_DECODE_GEMM=1` 后仅允许 gfx938 64 或 72 CU。类型、布局、设备或尺寸不匹配，以及图捕获前未预热时沿用原实现。当前分派依据操作数，开关仅建议用于该模型的独立 Decode 服务。
+- `SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG` 支持本机调优的 JSON 文件。显式设为 `auto` 可跳过内置的设备相关算法表。未设置时保持原行为。变更调优文件或开关后重启服务并重新捕获图。
+- 已完成 CPU 分派与回退测试、Triton 解释器新旧实现对照和 gfx938 离线编译。整理后的代码尚未在双机执行。72 CU 的算法表、数值和性能需要在目标环境验证。

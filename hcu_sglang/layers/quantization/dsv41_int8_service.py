@@ -187,6 +187,8 @@ _DEFAULT_SERVICE_CONFIG = {'algorithms': {'wo_a:1:4096:8:8192:1024:0': '9d220000
 @lru_cache(maxsize=1)
 def _service_config():
     path = os.environ.get("SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG")
+    if path == "auto":
+        return {"algorithms": {}}
     return json.loads(Path(path).read_text()) if path else _DEFAULT_SERVICE_CONFIG
 
 @lru_cache(maxsize=1)
@@ -543,6 +545,13 @@ def _project_packed(
             or xs.shape != (m, groups, 1) or xs.dtype != torch.float32
             or not xs.is_contiguous() or q.device != x.device or xs.device != x.device):
         raise ValueError("Invalid pitched WoA INT8 operand")
+    if role == "markov_full" and dtype == torch.bfloat16 and m == 20:
+        from .dsv41_decode_gemm import try_markov
+
+        result = try_markov(q, packed, xs, s, _layout(role, m, groups, rank, k))
+        if result is not None:
+            return result
+
     raw = torch.empty((m, groups, rank), device=x.device, dtype=torch.int32)
     _load().gemm(q, packed, raw, plan)
     if quantize_output:
