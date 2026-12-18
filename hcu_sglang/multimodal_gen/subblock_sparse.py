@@ -1,11 +1,14 @@
 import os
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import MethodType
 
 import torch
 
-from hcu_sglang.config import subblock_sage_fallback_enabled
+from hcu_sglang.config import (
+    subblock_sage_compute_enabled,
+    subblock_sage_fallback_enabled,
+)
 from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
 
 
@@ -21,8 +24,9 @@ def _sorted_active_indices(index, block_counts, num_blocks):
     return torch.where(active, ordered, index)
 
 
-def hcu_sparse_attention(q, k, v, index, topk, softmax_scale, block_counts=None):
-    from dcu_bsa import bsa_attn_blk64_fwd
+def hcu_sparse_attention(
+    q, k, v, index, topk, softmax_scale, block_counts=None, *, use_sage=False
+):
     from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
         _cached_block_sizes,
     )
@@ -30,6 +34,28 @@ def hcu_sparse_attention(q, k, v, index, topk, softmax_scale, block_counts=None)
     sizes = _cached_block_sizes(k.shape[1], k.device)
     if not _compact_route_ready.get():
         index = _sorted_active_indices(index, block_counts, sizes.numel())
+    if (
+        use_sage
+        and q.ndim == 4
+        and q.shape == k.shape == v.shape
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+    ):
+        try:
+            from sageattention import sageattn_subblock
+        except ImportError as exc:
+            raise RuntimeError(
+                "HCU_SUBBLOCK_SAGE_COMPUTE requires a gfx938 sageattention-das "
+                "build with sageattn_subblock"
+            ) from exc
+        if block_counts is None:
+            block_counts = index.new_full(index.shape[:-1], topk)
+        return sageattn_subblock(q, k, v, index, block_counts, sm_scale=softmax_scale)
+
+    from dcu_bsa import bsa_attn_blk64_fwd
+
     out, _ = bsa_attn_blk64_fwd(
         q,
         k,
@@ -74,18 +100,20 @@ def around_route(original, router, q, k, sparsity, softmax_scale):
 
 
 @lru_cache(maxsize=None)
-def _resolve_hcu_runner(device, compute_mode):
+def _resolve_hcu_runner(device, compute_mode, use_sage):
     arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
     if arch not in ("gfx936", "gfx938") or compute_mode != "bf16":
         raise ValueError(
             f"DCU SubBlock requires gfx936/gfx938 and bf16, got {arch}/{compute_mode}"
         )
+    if arch == "gfx938" and use_sage:
+        return partial(hcu_sparse_attention, use_sage=True)
     return hcu_sparse_attention
 
 
 def around_get_runner(original, device, compute_mode="bf16"):
     if device.type == "cuda" and is_hcu():
-        return _resolve_hcu_runner(device, compute_mode)
+        return _resolve_hcu_runner(device, compute_mode, subblock_sage_compute_enabled())
     return original(device, compute_mode)
 
 

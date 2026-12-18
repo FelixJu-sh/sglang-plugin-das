@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import msgspec
 import torch
 
-from hcu_sglang.config import SUBBLOCK_SAGE_FALLBACK_ENV
+from hcu_sglang.config import SUBBLOCK_SAGE_COMPUTE_ENV, SUBBLOCK_SAGE_FALLBACK_ENV
 from hcu_sglang.multimodal_gen import attention, subblock_sparse as bsa
 
 
@@ -88,6 +88,53 @@ class SubBlockHcuTests(unittest.TestCase):
             runner = bsa.around_get_runner(original, device, "sage_fp8")
         self.assertIs(runner, original.return_value)
         original.assert_called_once_with(device, "sage_fp8")
+
+    def test_sparse_sage_preserves_router_metadata(self):
+        q = torch.empty(1, 129, 1, 128, dtype=torch.bfloat16)
+        route = torch.tensor([[[[2, 1, 0], [0, 1, 2], [2, 0, 1]]]], dtype=torch.int32)
+        mixed = torch.tensor([[[2, 3, 0]]], dtype=torch.int32)
+        sage = Mock(return_value=object())
+        kernel = Mock(return_value=(object(), None))
+        modules = {
+            "sageattention": SimpleNamespace(sageattn_subblock=sage),
+            "dcu_bsa": SimpleNamespace(bsa_attn_blk64_fwd=kernel),
+            "sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn":
+                SimpleNamespace(_cached_block_sizes=lambda *_: torch.tensor([64, 64, 1])),
+        }
+        device = torch.device("cuda")
+        properties = SimpleNamespace(gcnArchName="gfx938:sramecc+")
+        bsa._resolve_hcu_runner.cache_clear()
+        self.addCleanup(bsa._resolve_hcu_runner.cache_clear)
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {SUBBLOCK_SAGE_COMPUTE_ENV: "1"}),
+            patch.object(bsa, "is_hcu", return_value=True),
+            patch.object(torch.cuda, "get_device_properties", return_value=properties),
+        ):
+            runner = bsa.around_get_runner(Mock(), device)
+            self.assertIs(runner(q, q, q, route, 3, 0.125, mixed), sage.return_value)
+            self.assertIs(sage.call_args.args[4], mixed)
+            self.assertEqual(sage.call_args.args[3].tolist(), [[[[1, 2, 0], [0, 1, 2], [2, 0, 1]]]])
+            self.assertEqual(sage.call_args.kwargs, {"sm_scale": 0.125})
+
+            self.assertIs(runner(q, q, q, route, 3, 0.125), sage.return_value)
+            self.assertEqual(sage.call_args.args[4].tolist(), [[[3, 3, 3]]])
+            self.assertEqual(sage.call_args.args[4].dtype, torch.int32)
+            kernel.assert_not_called()
+
+            wider_batch = q.expand(2, -1, -1, -1)
+            self.assertIs(
+                runner(wider_batch, wider_batch, wider_batch, route.expand(2, -1, -1, -1), 3, 0.125),
+                kernel.return_value[0],
+            )
+            os.environ[SUBBLOCK_SAGE_COMPUTE_ENV] = "0"
+            self.assertIs(bsa.around_get_runner(Mock(), device), bsa.hcu_sparse_attention)
+            os.environ[SUBBLOCK_SAGE_COMPUTE_ENV] = "1"
+            properties.gcnArchName = "gfx936"
+            self.assertIs(
+                bsa.around_get_runner(Mock(), torch.device("cuda", 1)),
+                bsa.hcu_sparse_attention,
+            )
 
     def test_sage_fallback_is_opt_in(self):
         base = "sglang.multimodal_gen.runtime.layers.attention"

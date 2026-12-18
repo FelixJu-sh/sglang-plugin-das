@@ -5374,6 +5374,22 @@ SHA-256 为 `9a5dd64c8c3f64fd2333e5732937729e32b6ffe108d8a8555c52039e30f6a7b8`�
 本次 22 项相关单测中通过 21 项，独立 `dcu_bsa` wheel 的单测因该环境
 使用 AITER 而跳过。Ref2VA 的本提交整服务验证和性能 A/B 待执行。
 
+### 2026-12-18 gfx938 稀疏 SageAttention 计算
+
+在插件基线 `17df35e` 上扩展现有 SubBlock runner。配置方法见
+[稀疏 SageAttention 计算](configuration.md#minimax-h3-稀疏-sageattention-计算)。
+插件将 Q/K/V、K/V 块索引、每行有效块数和 softmax scale 传给
+`sageattn_subblock`。固定选块数的调用由插件生成逐行计数张量。
+启用后由 SageAttention 执行 INT8 QK、FP8 PV 和 BF16 输出。导入算子前检查
+gfx938 和接口形状，默认分派和不满足接口条件的输入继续走原 BF16 SubBlock。
+
+CPU 分派单测 7 项通过，1 项独立 BF16 HIP 测试在 CPU 模式下跳过。gfx938
+单卡使用 SageAttention `adedc62` 的 Python 入口及同源码布局优化构建
+（扩展 SHA-256 `82cc2fb931efe291fc9e943518f9ab0195a41e1bcf746c3e56f5efdd86ff38bd`）。
+对 T2VA、FL2VA、Ref2VA 保存的 rank 0 路由和合成 BF16 Q/K/V，
+插件命中新算子，传入原逐行块数，输出与同一索引直接调用 SageAttention 逐位一致。
+本轮验证范围为 runner 接线和固定输入回放。完整服务、Graph 回放以及端到端性能和精度待测。
+
 ## 2026-11-20 Qwen-Image 2.1 四卡 Ulysses 直收
 
 在 `release/sglang_v0.5.22`（基线 `8b730e0`）将实验插件的 Ulysses 直收迁入

@@ -333,3 +333,17 @@ graph 的服务使用现有稠密实现。未安装 SageAttention 或 wheel 缺�
 
 本项使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) 维护。
 版本、测试和适用边界见 [开发记录](hcu-sglang-development.md#2026-12-03-按请求选择-sageattention-稠密回退)。
+
+
+## MiniMax H3 稀疏 SageAttention 计算
+
+设置 `HCU_SUBBLOCK_SAGE_COMPUTE=1` 并重启服务后，gfx938 上符合接口的
+SubBlock 稀疏调用使用 SageAttention 的 INT8 QK、FP8 PV，返回 BF16。
+该布尔开关默认关闭，与控制早期稠密路径的 `HCU_SUBBLOCK_SAGE_FALLBACK`
+独立。继续使用 `--attention-backend subblock_sparse_attn`。
+
+稀疏入口要求 gfx938 的 `sageattention-das` 构建包含 `sageattn_subblock`，
+例如 SageAttention 源码提交 `adedc62`。入口接受成组的 BF16 Q/K/V，
+形状为 `[1,S,H,128]`，末维连续。现有 router 提供每个 Q 块的 K/V 索引
+与有效块数。gfx936 和其余形状使用原 BF16 SubBlock。如果在受支持的
+形状上启用了该开关，缺少对应 SageAttention 入口会报错并指明依赖。

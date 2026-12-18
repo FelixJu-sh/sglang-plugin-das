@@ -191,3 +191,13 @@ def subblock_sage_fallback_enabled():
     if raw not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
         raise ValueError(f"{SUBBLOCK_SAGE_FALLBACK_ENV}: invalid boolean {raw!r}")
     return raw in {"1", "true", "yes", "on"}
+
+
+SUBBLOCK_SAGE_COMPUTE_ENV = "HCU_SUBBLOCK_SAGE_COMPUTE"
+
+
+def subblock_sage_compute_enabled():
+    raw = os.environ.get(SUBBLOCK_SAGE_COMPUTE_ENV, "0").lower()
+    if raw not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+        raise ValueError(f"{SUBBLOCK_SAGE_COMPUTE_ENV}: invalid boolean {raw!r}")
+    return raw in {"1", "true", "yes", "on"}
