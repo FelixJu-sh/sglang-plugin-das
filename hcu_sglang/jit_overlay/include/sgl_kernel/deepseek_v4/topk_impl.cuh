@@ -659,6 +659,7 @@ struct TopKRadixBase : TopKConfig {
       }
       __syncthreads();
       // bucket_lo is aligned to the previous digit, so (key - bucket_lo) >> lo is this digit.
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       uint32_t r_prev_bin = 0;
       uint32_t r_prev_cnt = 0;
       scan([&](float val, uint32_t) {
@@ -676,6 +677,13 @@ struct TopKRadixBase : TopKConfig {
         }
       });
       if (r_prev_cnt != 0) atomicAdd(&hist[r_prev_bin], r_prev_cnt);
+#else
+      scan([&](float val, uint32_t) {
+        if (!(val >= v_lo && val < v_hi)) return;
+        const auto d = extract_exact_bin(val) - bucket_lo;
+        if (d <= bucket_mask) atomicAdd(&hist[d >> lo], 1);
+      });
+#endif
       __syncthreads();
       refine_find_threshold(hist, active, remain, handle);
       const auto match = handle->match;
@@ -691,6 +699,7 @@ struct TopKRadixBase : TopKConfig {
     const auto bucket_hi = bucket_lo + bucket_mask + 1u;
     if (tx == 0) smem->count_eq = 0;
     __syncthreads();
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
     bool r_eq_full = false;
     uint32_t r_eq_overflow = 0;
     scan([&](float val, uint32_t idx) {
@@ -714,6 +723,20 @@ struct TopKRadixBase : TopKConfig {
       }
     });
     if (r_eq_overflow != 0) atomicAdd(&smem->count_eq, r_eq_overflow);
+#else
+    scan([&](float val, uint32_t idx) {
+      if (!(val >= v_lo && val < v_hi)) return;
+      const auto key = extract_exact_bin(val);
+      if (key >= bucket_hi) {
+        const auto pos = atomicAdd(&smem->count_gt, 1);
+        if (pos < topk) [[likely]]
+          problem.emit(pos, idx);
+      } else if (key >= bucket_lo) {
+        const auto slot = atomicAdd(&smem->count_eq, 1);
+        if (slot < kMaxNumTie) smem->tie_values[slot] = {val, idx};
+      }
+    });
+#endif
     __syncthreads();
   }
 
@@ -772,7 +795,9 @@ struct TopKRegister : TopKRadixBase<12> {
     }
 
     const auto tail_start = (problem.seq_len - 1) % kVecSize + 1;
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
     uint32_t reg_zero_cnt = 0;
+#endif
 #pragma unroll
     for (uint32_t i = 0; i < kLocalVecs; ++i) {
       const auto vi = tx + kBlockSize * i;
@@ -788,6 +813,7 @@ struct TopKRegister : TopKRadixBase<12> {
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {
         const auto idx = vi * kVecSize + j;
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
         if constexpr (kExactLowIdx) {
           if (idx < left_skip || idx >= problem.seq_len) continue;
           atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits, true>(local_vecs[i][j])], 1);
@@ -799,12 +825,20 @@ struct TopKRegister : TopKRadixBase<12> {
             atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(v)], 1);
           }
         }
+#else
+        if constexpr (kExactLowIdx) {
+          if (idx < left_skip || idx >= problem.seq_len) continue;
+        }
+        atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits, kExactLowIdx>(local_vecs[i][j])], 1);
+#endif
       }
     }
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
     if constexpr (!kExactLowIdx) {
       const auto zsum = warp::reduce_sum(reg_zero_cnt);
       if ((tx % kWarpSize) == 0 && zsum != 0) atomicAdd(&smem->histogram[1u << (kHistBits - 1)], zsum);
     }
+#endif
     if constexpr (!kExactLowIdx) {
       const auto num_padding = kVecSize - tail_start + problem.input_start;
       if (tx == 0 && num_padding > 0) {
@@ -870,9 +904,11 @@ struct TopKRegister : TopKRadixBase<12> {
         __syncthreads();
       }
 
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       bool eq_full = false;
       uint32_t eq_overflow = 0;
       uint32_t local_tie_nonzero = 0;
+#endif
 #pragma unroll
       for (uint32_t i = 0; i < kLocalVecs; ++i) {
         const auto vi = tx + kBlockSize * i;
@@ -888,6 +924,7 @@ struct TopKRegister : TopKRadixBase<12> {
               problem.emit(pos, idx);
             }
           } else if (val >= v_lo) {
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
             if (zero_bin && __float_as_uint(val) != 0u) local_tie_nonzero = 1u;
             if (!eq_full) {
               const auto pos = atomicAdd(&smem->count_eq, 1);
@@ -899,14 +936,23 @@ struct TopKRegister : TopKRadixBase<12> {
             } else {
               ++eq_overflow;
             }
+#else
+            const auto pos = atomicAdd(&smem->count_eq, 1);
+            if (zero_bin && __float_as_uint(val) != 0u) atomicOr(&smem->tie_nonzero, 1u);
+            if (pos < kMaxNumTie) [[likely]] {
+              smem->tie_values[pos] = {val, idx};
+            }
+#endif
           }
         }
       }
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       {
         const auto osum = warp::reduce_sum(eq_overflow);
         if ((tx % kWarpSize) == 0 && osum != 0) atomicAdd(&smem->count_eq, osum);
       }
       if (local_tie_nonzero != 0) atomicOr(&smem->tie_nonzero, 1u);
+#endif
 
       // Phase 4: Handle ties.
       __syncthreads();
@@ -914,6 +960,7 @@ struct TopKRegister : TopKRadixBase<12> {
         // Buffer holds an arrival-order subset; re-stage it on the exact key.
         refine_ties(problem, smem, v_lo, v_hi, smem->count_eq);
       }
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       const auto count_gt = smem->count_gt;
       const auto count_eq = smem->count_eq;
       const auto remain_topk = count_gt < topk ? topk - count_gt : 0;
@@ -924,6 +971,7 @@ struct TopKRegister : TopKRadixBase<12> {
         }
         return;
       }
+#endif
       finish_candidates<false>(problem, smem);
     }
   }
@@ -950,7 +998,8 @@ struct TopKStreaming : TopKRadixBase<12> {
     __syncthreads();
     PDLWaitPrimary<kUsePDL>();
 
-    // Phase 1: Load and build histogram (accumulate +0.0f in VGPR to avoid 64-way LDS bank conflicts)
+    // Phase 1: Load and build histogram
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
     constexpr uint32_t kZeroBin = 1u << (kHistBits - 1);
     uint32_t zero_cnt = 0;
     for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
@@ -971,6 +1020,15 @@ struct TopKStreaming : TopKRadixBase<12> {
       const auto zsum = warp::reduce_sum(zero_cnt);
       if ((tx % kWarpSize) == 0 && zsum != 0) atomicAdd(&smem->histogram[kZeroBin], zsum);
     }
+#else
+    for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
+      if constexpr (kExactLowIdx) {
+        if (idx < left_skip) return;
+      }
+      const auto bin = extract_coarse_bin<kHistBits, kExactLowIdx>(val);
+      atomicAdd(&smem->histogram[bin], 1);
+    });
+#endif
     if constexpr (!kExactLowIdx) {
       const auto num_padding = problem.input_start;
       if (tx == 0 && num_padding != 0) {
@@ -1028,9 +1086,11 @@ struct TopKStreaming : TopKRadixBase<12> {
         if (tx == 0) smem->tie_nonzero = 0;
         __syncthreads();
       }
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       bool eq_full = false;
       uint32_t eq_overflow = 0;
       uint32_t local_tie_nonzero = 0;
+#endif
       for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
         if (val >= v_hi) {
           const auto pos = atomicAdd(&smem->count_gt, 1);
@@ -1038,6 +1098,7 @@ struct TopKStreaming : TopKRadixBase<12> {
             problem.emit(pos, idx);
           }
         } else if (val >= v_lo) {
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
           if (zero_bin && __float_as_uint(val) != 0u) local_tie_nonzero = 1u;
           if (!eq_full) {
             const auto pos = atomicAdd(&smem->count_eq, 1);
@@ -1049,13 +1110,22 @@ struct TopKStreaming : TopKRadixBase<12> {
           } else {
             ++eq_overflow;
           }
+#else
+          const auto pos = atomicAdd(&smem->count_eq, 1);
+          if (zero_bin && __float_as_uint(val) != 0u) atomicOr(&smem->tie_nonzero, 1u);
+          if (pos < kMaxNumTie) [[likely]] {
+            smem->tie_values[pos] = {val, idx};
+          }
+#endif
         }
       });
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       {
         const auto osum = warp::reduce_sum(eq_overflow);
         if ((tx % kWarpSize) == 0 && osum != 0) atomicAdd(&smem->count_eq, osum);
       }
       if (local_tie_nonzero != 0) atomicOr(&smem->tie_nonzero, 1u);
+#endif
 
       // Phase 4: Handle ties. Drive the output layout from the *collect* counts so it
       // is self-consistent with the fp32 classification above (rather than the fp16
@@ -1067,6 +1137,7 @@ struct TopKStreaming : TopKRadixBase<12> {
         // See the register path.
         refine_ties(problem, smem, v_lo, v_hi, smem->count_eq);
       }
+#if defined(SGL_HCU_TOPK_ZERO_CONTENTION) && SGL_HCU_TOPK_ZERO_CONTENTION
       const auto count_gt = smem->count_gt;
       const auto count_eq = smem->count_eq;
       const auto remain_topk = count_gt < topk ? topk - count_gt : 0;
@@ -1077,6 +1148,7 @@ struct TopKStreaming : TopKRadixBase<12> {
         }
         return;
       }
+#endif
       finish_candidates<false>(problem, smem);
     }
   }
