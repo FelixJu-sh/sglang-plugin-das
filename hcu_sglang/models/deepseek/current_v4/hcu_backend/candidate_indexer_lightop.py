@@ -29,7 +29,8 @@ from hcu_sglang.models.deepseek.current_v4.hcu_backend.topk import (
 
 
 def _use_fast_candidate_topk() -> bool:
-    return os.environ.get("SGLANG_HCU_FAST_CANDIDATE_TOPK", "1") == "1"
+    from sglang.srt.environ import envs
+    return envs.SGLANG_HCU_FAST_CANDIDATE_TOPK.get()
 
 
 @triton.jit
