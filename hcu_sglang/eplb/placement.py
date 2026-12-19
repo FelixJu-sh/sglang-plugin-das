@@ -119,7 +119,7 @@ def compute_logical_to_rank_dispatch_physical_map(
 
     r = random.Random(seed)
     dispatch_policy = static_dispatch_policy()
-    if dispatch_policy not in ("nearest", "locality_fair", "striped"):
+    if dispatch_policy not in ("nearest", "locality_fair", "striped", "waterfill"):
         raise ValueError(f"Unknown static expert dispatch policy: {dispatch_policy}")
 
     device = logical_to_all_physical_map.device
@@ -148,7 +148,7 @@ def compute_logical_to_rank_dispatch_physical_map(
                 logical_to_all_physical_map, layer_id, logical_expert_id
             )
 
-            if dispatch_policy in ("locality_fair", "striped"):
+            if dispatch_policy in ("locality_fair", "striped", "waterfill"):
                 choices = _assign_locality_fair_experts(
                     candidate_physical_expert_ids=candidate_physical_expert_ids,
                     ep_size=ep_size,
@@ -327,7 +327,7 @@ def _around(implementation):
 
 def after_cli(result, parser):
     if is_hcu() and "--ep-static-dispatch-policy" not in parser._option_string_actions:
-        parser.add_argument("--ep-static-dispatch-policy", dest="hcu_plugin_ep_static_dispatch_policy", choices=("nearest", "locality_fair", "striped"), default=None, help="Choose nearest or locality-fair static replica placement.")
+        parser.add_argument("--ep-static-dispatch-policy", dest="hcu_plugin_ep_static_dispatch_policy", choices=("nearest", "locality_fair", "striped", "waterfill"), default=None, help="Choose nearest or locality-fair static replica placement.")
     return result
 
 
