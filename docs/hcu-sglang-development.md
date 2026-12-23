@@ -81,6 +81,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复](#2026-12-10-glm-53-flash-fp8-线性变基同步与-prefill-超时日志修复)
 - [2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复](#2026-12-10-glm-53-flash-fp8-0518-对齐与评审缺陷修复)
 - [2026-12-15 Qwen4 GDN 输入投影权重对齐](#2026-12-15-qwen4-gdn-输入投影权重对齐)
+- [2026-12-15 QSA Compact KV 提前退出](#2026-12-15-qsa-compact-kv-提前退出)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -1959,6 +1960,13 @@ Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP 
 启动前设置 `SGLANG_QWEN4_ALIGN_GDN_IN_PROJ=1`，默认关闭。仅在 gfx938、`qwen4_exp_text`、注意力 TP1 且宿主已合并无缩放的 BF16 权重时生效。QKVZ 占 12288 行，BA 占 64 行，输入宽度为 2048。加载时将 12352 行补零至 12800 行，每层增加 1.75 MiB。两个参数仍指向有效行，前向保留宿主的分派逻辑，只裁剪补齐的 BA 输出。
 
 `tests/test_qwen4_gdn_alignment.py` 覆盖回退和裁剪。gfx938 上运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest tests/runtime/qwen4_gdn_alignment.py`，检查权重共享、重复初始化、FP32 参考精度和更新输入后的 Graph 回放。矩阵形状变化可能改变累加顺序，不保证与原路径逐位相同。
+## 2026-12-15 QSA Compact KV 提前退出
+
+在 `qwen4_exp.register_hooks` 接入 `qwen_sparse_kv_extraction_compact_triton`。普通三维 KV 用 `unsqueeze(2)` 构造单槽页视图，复用 `qsa_kv.py` 中的 HCU FA 紧凑收集内核。该内核先从 `cu_k` 读取行数，整块超出范围时提前退出，部分有效的尾块仍使用掩码。设置 `zero_fill_cols` 时交回宿主写零。
+
+在 gfx938 上执行 `python -m pytest tests/runtime/qwen4_qsa_kv.py -k compact_kv_block_boundaries`。原有紧凑与补零两组 E4M3FN 到 BF16 用例均通过，覆盖空行、16 列边界和 TopK=33。未测整模或性能。
+
+新增 E5M2 到 BF16 的同组边界测试。两种输入类型均按有效长度 0、1、15、16、17、33 比对宿主输出，分别覆盖紧凑布局和补零至 48 列的回退路径。新增用例尚未在实卡执行。
 
 ## 附录：布局、操作方式与汇总
 
