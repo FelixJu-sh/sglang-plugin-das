@@ -8756,3 +8756,25 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成输入验证。
 移至 `92ca9a1` 后，`attention.py` 与 `sparge_attn.py` 和实测版本逐字节一致。
 新基线未重跑实卡，未测 BW1000、整模生成、Graph 和性能。该算子不提供 Ring 所需的 LSE。
+## 2026-12-21 · DeepSeek V4.1 W4A8 Decode GEMM
+
+基于插件 `62ee389` 和适配器 `e68ea27`，沿用现有 INT8 投影、Markov 与 BF16 线性层调用入口。插件的 `SGLANG_HCU_DSV41_DECODE_GEMM` 默认为 `blas`。调试脚本直接使用主仓，默认选择 `hybrid`，并设 `SGLANG_OPT_BF16_FP32_GEMM_ALGO=cublas`。在 gfx938 上，混合模式仅为选中的形状启动 Triton，其他形状回退到原库路径。重排权重仅适用于推理期间保持不变的权重，图捕获时若未预热就回退。打包时需包含 `hcu_sglang/layers/quantization/dsv41_gemm_specializations.py`。
+
+单测 `tests/runtime/test_dsv41_decode_gemm.py` 的 11 项通过。两节点各 16 张 gfx938 64CU，DP32、EP32、DSpark 5、单卡 BS32、最大并发 1024、静态显存比例 0.85，使用共享 Engram，关闭 Weight Cache。主模型与草稿模型均完成图捕获。使用原版 TX 客户端、fake prefill、输入参数 110K（实际 111596）、目标输出 512、其他输出 1024、模拟接受长度 3.7。三次目标请求的步耗时均值为 81.283 ms。该值仅记录本次组合测试，未做同环境纯 BLAS 对照。未验证 72CU、真实文本精度或新构建的 wheel。
+
+上述 TX 数据在模块和内核改名前采集。改名后复核分派单测和 Triton 入口名称，未重新执行整模性能测试。
+
+## 2026-12-22 · DeepSeek V4.1 FP4 Paged MQA Logits 与 Gather 双后端切换
+
+为对齐 `lightop` 最近两笔优化迁移（`8e7a8eb1` 与 `391a6b76`），插件保留原 `lightop` 路径并通过环境变量支持切换新后端：
+
+- `SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND`（`lightop` / `deepgemm`，默认 `lightop`）：控制 DSV4.1 FP4 paged MQA logits decode indexer 路由至 `lightop` 或 `deepgemm-das`；`candidate_block_table` 场景保持在 `lightop`。
+- `SGLANG_DSV4_HCU_BF16_GATHER_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：控制 DSV4 FP8→BF16 paged KV gather/upconvert 路由至 `lightop` 或 `aiter-das`（按需惰性导入 `aiter.ops.dsv4_gather_upconvert`）。对齐 `aiter-das` 上游 PR #60（`63bed48`）后，`aiter` 分支仅要求单一接口 `dsv4_gather_upconvert_compact_k_cache_paged`，纯 SWA（含 `Q=160` 等大 batch）通过 `bk=0` 零长度切片复用同一接口，双 SWA+Extra 走 `combined` 工作区，`dedup` 未显式开启时静默禁用。
+
+在 `rye_sglang_adapter`（`source /opt/open-sglang/env.sh`）验证：`tests/runtime/test_dsv41_dual_backends.py`（4 项 `OK`）、`ci/l0_gate.py`（`passed`）、`python3 -m unittest discover -s tests`（607 项通过，16 项跳过）。既有 `tests/runtime/test_dsv41_decode_bf16_gather.py` 因测试 fixture 未设置 `_dsv4_compact_gather_enabled`（历史遗留）报错，本次未改动。
+
+## 2026-12-22 · Rebase 上游 PR #347、迁移 PR #261 SwiGLU 2304 与 mHC gfx938 至 AITER
+
+- 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
+- `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
+- 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。
