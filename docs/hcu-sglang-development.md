@@ -8097,6 +8097,10 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 - 验证：在 BW100（64 CU，gfx936）与 BW150（80 CU，gfx936）两套环境（Python 3.10.12、PyTorch 2.11.0+dtk2604、Triton 3.6.0+dtk2604、SGLang 0.5.18+dtk2604）通过 `python3 ci/l0_gate.py` 与 `tests/test_hcu_host_pool_ptrs.py`（5/5）；两机单卡对 13 层转置 K/V 主机缓冲执行 `cudaHostRegister(ptr, nbytes, 2)`，直调 HIP 与委托宿主转换均 13/13 通过，Triton 设备解引用读回一致，模拟 `+4 GiB` 偏移一致，注册与注销均返回 0。本地运行 `python3 tools/build_guide.py` 及 `--check` 通过，按主分支近期 PR 处理保留 `architecture.html` 原快照。
 - 验证范围：同源主机指针表转换修复已在真实非同址映射部署环境中解决 `Virtual Memory Fault` 报错；本 PR 另在 BW100、BW150 实卡与离线单测中完整覆盖了 `make_kernel_ptr_table` / `kernel_accessible_host_ptr` 委托、`hipHostGetDevicePointer` 直调、13 层转置切片设备解引用读回、非同址偏移映射及错误码/空指针拒绝回退。合入前 `sglang 1.0.0` 全量容器单测由 PR 的 `ci-hcu` CI 覆盖。
 
+## 2026-12-22 MiniMax-H3 FA2 直接读取 QKV 视图
+
+`HcuFlashAttention2Impl.forward_varlen` 默认沿用连续化处理。设置 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_STRIDED_QKV=1` 后，gfx938 上符合条件的 BF16 推理可直接使用 Ulysses 交换后的 QKV 视图。8 卡 5 秒 50 步验证中，rank 0 四个采样步的目标复制从 600 次降至 0 次，成片逐字节一致。10 秒和 15 秒仅验证了单算子输出。
+
 ## MiniMax-H3-Image FP32 参考图 padding 融合
 
 `SGLANG_HCU_MINIMAX_H3_IMAGE_REFERENCE_PADDING=1` 在单张 gfx936 的 2048×2048、
